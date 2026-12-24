@@ -285,28 +285,254 @@ def append_result(path: Path, row: dict) -> None:
 # Browser run
 # --------------------------------------------------------------------------
 
+
+# ---------------------------------------------------------------------------
+# Auto-detect form fields
+#
+# The configured selector is tried first. If it doesn't match anything
+# visible, the page is scanned and each field is scored by type,
+# autocomplete, name/id, placeholder, aria-label and its <label> text,
+# so sites that name fields differently (user_email, fname, dob_day,
+# "Enter your email", ...) still work without manual selector editing.
+# ---------------------------------------------------------------------------
+
+_FIELD_KEYWORDS = {
+    "email": (["email", "e-mail", "e_mail", "mail address"], ["password", "code"]),
+    "first_name": (["first name", "firstname", "first_name", "fname",
+                    "given name", "given_name"], ["last", "surname", "family"]),
+    "last_name": (["last name", "lastname", "last_name", "lname", "surname",
+                   "family name", "family_name"], ["first", "given"]),
+    "name": (["full name", "fullname", "full_name", "your name", "name"],
+             ["first", "last", "user", "surname"]),
+    "username": (["username", "user name", "user_name", "handle"], []),
+    "password": (["password", "passwd", "pwd"], []),
+    "birth_day": (["birth day", "birth_day", "day of birth", "dob day",
+                   "dob_day", "bday-day", "day", "dd"], ["month", "year"]),
+    "birth_month": (["birth month", "birth_month", "month of birth",
+                     "dob month", "dob_month", "bday-month", "month", "mm"],
+                    ["day", "year"]),
+    "birth_year": (["birth year", "birth_year", "year of birth", "dob year",
+                    "dob_year", "bday-year", "year", "yyyy"], ["day", "month"]),
+    "birthdate": (["date of birth", "birthdate", "birth date", "dob",
+                   "birthday"], []),
+    "age": (["age"], []),
+    "code": (["verification code", "verify code", "one-time", "one time",
+              "otp", "code", "pin", "confirm"], ["password", "email"]),
+}
+
+_AUTOCOMPLETE_KIND = {
+    "email": "email", "given-name": "first_name", "family-name": "last_name",
+    "name": "name", "username": "username", "new-password": "password",
+    "current-password": "password", "bday": "birthdate",
+    "bday-day": "birth_day", "bday-month": "birth_month",
+    "bday-year": "birth_year", "one-time-code": "code",
+}
+
+
+def _kind_from_template(template: str) -> str:
+    for kind in ("birth_day", "birth_month", "birth_year", "birthdate",
+                 "first_name", "last_name", "username", "password",
+                 "email", "code", "age", "name"):
+        if "{" + kind + "}" in (template or ""):
+            return kind
+    return ""
+
+
+def _scan_fields(page) -> list[dict]:
+    try:
+        return page.evaluate(
+            """() => [...document.querySelectorAll('input, select, textarea')]
+              .map((el, i) => {
+                const r = el.getBoundingClientRect();
+                const style = getComputedStyle(el);
+                let label = '';
+                if (el.id) {
+                  const l = document.querySelector(`label[for="${el.id}"]`);
+                  if (l) label = l.innerText || '';
+                }
+                if (!label && el.closest('label'))
+                  label = el.closest('label').innerText || '';
+                return {
+                  index: i, tag: el.tagName.toLowerCase(),
+                  type: (el.getAttribute('type') || '').toLowerCase(),
+                  name: el.getAttribute('name') || '',
+                  id: el.id || '',
+                  placeholder: el.getAttribute('placeholder') || '',
+                  aria: el.getAttribute('aria-label') || '',
+                  autocomplete: (el.getAttribute('autocomplete') || '').toLowerCase(),
+                  maxlength: el.getAttribute('maxlength') || '',
+                  label: label.trim().slice(0, 80),
+                  visible: r.width > 0 && r.height > 0 &&
+                           style.visibility !== 'hidden' &&
+                           style.display !== 'none' &&
+                           el.type !== 'hidden',
+                };
+              })""")
+    except Exception:
+        return []
+
+
+def _score_field(field: dict, kind: str) -> int:
+    if not field.get("visible") or field.get("type") in (
+            "hidden", "submit", "button", "checkbox", "radio", "file"):
+        return -999
+    hay = " ".join(str(field.get(k, "")) for k in
+                   ("name", "id", "placeholder", "aria", "label")).lower()
+    hay = hay.replace("-", " ").replace("_", " ")
+    score = 0
+    if _AUTOCOMPLETE_KIND.get(field.get("autocomplete", "")) == kind:
+        score += 50
+    if kind == "email" and field.get("type") == "email":
+        score += 40
+    if kind == "password" and field.get("type") == "password":
+        score += 40
+    if kind == "birthdate" and field.get("type") == "date":
+        score += 40
+    if kind in ("birth_day", "birth_month", "birth_year", "age", "code") \
+            and field.get("type") in ("number", "tel"):
+        score += 5
+    keywords, negatives = _FIELD_KEYWORDS.get(kind, ([], []))
+    for kw in keywords:
+        if kw.replace("_", " ") in hay:
+            score += 20 if " " in kw else 12
+    for kw in negatives:
+        if kw in hay:
+            score -= 25
+    if kind == "code" and field.get("maxlength") == "1":
+        score += 15
+    return score
+
+
+def detect_field(page, kind: str):
+    """Best-matching visible field for `kind`, or None."""
+    if not kind:
+        return None
+    best, best_score = None, 0
+    for field in _scan_fields(page):
+        score = _score_field(field, kind)
+        if score > best_score:
+            best, best_score = field, score
+    if best is None:
+        return None
+    return page.locator("input, select, textarea").nth(best["index"])
+
+
+def detect_code_boxes(page, selector: str):
+    """Configured code selector, else auto-detected OTP boxes."""
+    boxes = page.locator(selector)
+    try:
+        if boxes.count() and boxes.first.is_visible():
+            return boxes
+    except Exception:
+        pass
+    fields = [f for f in _scan_fields(page)
+              if _score_field(f, "code") > 0]
+    single = [f for f in fields if f.get("maxlength") == "1"]
+    chosen = single if len(single) >= 4 else fields[:1]
+    if not chosen:
+        return boxes
+    indexes = [f["index"] for f in chosen]
+    # Build a locator covering exactly the chosen inputs, in page order.
+    return _IndexedLocator(page, indexes)
+
+
+class _IndexedLocator:
+    """Minimal locator stand-in over specific field indexes (OTP boxes)."""
+
+    def __init__(self, page, indexes):
+        self._all = page.locator("input, select, textarea")
+        self._indexes = indexes
+
+    def count(self):
+        return len(self._indexes)
+
+    @property
+    def first(self):
+        return self._all.nth(self._indexes[0])
+
+    def nth(self, i):
+        return self._all.nth(self._indexes[i])
+
+
+def _say(msg: str) -> None:
+    fn = globals().get("log")
+    if callable(fn):
+        fn(msg)
+    else:
+        print(msg)
+
+
+
+
+def _select_value(locator, value: str) -> None:
+    """Select by value, label, number, or month name -- whatever matches."""
+    months = ["January", "February", "March", "April", "May", "June",
+              "July", "August", "September", "October", "November", "December"]
+    candidates = [value]
+    if value.isdigit():
+        candidates += [str(int(value)), f"{int(value):02d}"]
+        if 1 <= int(value) <= 12:
+            candidates += [months[int(value) - 1], months[int(value) - 1][:3]]
+    last = None
+    for cand in candidates:
+        for kwargs in ({"value": cand}, {"label": cand}):
+            try:
+                locator.select_option(**kwargs)
+                return
+            except Exception as exc:
+                last = exc
+    raise last
+
+
 def fill_fields(page, cfg: Config, identity: Identity, fields) -> None:
     for f in fields:
         if cfg.auth_mode == "email_code" and "{password}" in f.value:
             continue  # passwordless flow: no password field to fill
         value = identity.render(f.value)
         locator = page.locator(f.selector).first
-        locator.wait_for(state="visible", timeout=15_000)
+        try:
+            locator.wait_for(state="visible", timeout=6_000)
+        except Exception:
+            kind = _kind_from_template(f.value)
+            detected = detect_field(page, kind)
+            if detected is None:
+                locator.wait_for(state="visible", timeout=9_000)  # raise as before
+            _say(f"  Auto-detected the {kind or 'form'} field "
+                 f"(selector {f.selector!r} not found).")
+            locator = detected
         if f.action == "click":
             locator.click()
         elif f.action == "select":
-            try:
-                locator.select_option(value)
-            except Exception:
-                locator.select_option(label=value)
+            _select_value(locator, value)
         else:
-            locator.fill(value)
+            try:
+                locator.fill(value)
+            except Exception:
+                _select_value(locator, value)  # it was a <select> after all
 
 
 def click_and_wait(page, selector: str) -> None:
     if not selector:
         return
-    page.locator(selector).first.click()
+    button = page.locator(selector).first
+    try:
+        button.wait_for(state="visible", timeout=4_000)
+    except Exception:
+        button = None
+        for text in ("Continue", "Next", "Sign up", "Create account",
+                      "Verify", "Submit", "Register", "Join", "Get started"):
+            cand = page.get_by_role("button", name=text).first
+            try:
+                if cand.is_visible():
+                    button = cand
+                    _say(f"  Auto-detected the {text!r} button.")
+                    break
+            except Exception:
+                continue
+        if button is None:
+            page.locator(selector).first.click()  # raise the original error
+            return
+    button.click()
     page.wait_for_load_state("domcontentloaded", timeout=30_000)
     page.wait_for_timeout(1_500)
 
@@ -321,7 +547,7 @@ def enter_code(page, cfg: Config, identity: Identity) -> bool:
         code = ""
     if not code:
         return False
-    boxes = page.locator(cfg.code_selector)
+    boxes = detect_code_boxes(page, cfg.code_selector)
     boxes.first.wait_for(state="visible", timeout=15_000)
     if boxes.count() >= len(code) and boxes.count() > 1:
         for i, digit in enumerate(code):  # one-digit-per-box OTP layout
@@ -649,7 +875,7 @@ def enter_code(page, cfg, identity) -> bool:  # noqa: F811
     code = CODE_VALUE["code"].strip()
     if not code:
         return False
-    boxes = page.locator(cfg.code_selector)
+    boxes = detect_code_boxes(page, cfg.code_selector)
     boxes.first.wait_for(state="visible", timeout=15_000)
     if boxes.count() >= len(code) and boxes.count() > 1:
         for i, digit in enumerate(code):
@@ -1101,8 +1327,8 @@ def desktop_main() -> int:
 
     root = tk.Tk()
     root.title("Signup Bot")
-    root.geometry("1180x760")
-    root.minsize(980, 640)
+    root.geometry(f"1180x{min(820, root.winfo_screenheight() - 80)}")
+    root.minsize(900, 560)
 
     vars_ = {}
     def var(name, default=""):
@@ -1116,8 +1342,29 @@ def desktop_main() -> int:
 
     main_frame = ttk.Frame(root, padding=10)
     main_frame.pack(fill="both", expand=True)
-    left = ttk.Frame(main_frame)
-    left.pack(side="left", fill="y", padx=(0, 10))
+
+    # Left column scrolls (mouse wheel + scrollbar) so nothing is cut off
+    # on shorter screens.
+    left_canvas = tk.Canvas(main_frame, width=330, highlightthickness=0)
+    left_scroll = ttk.Scrollbar(main_frame, orient="vertical",
+                                command=left_canvas.yview)
+    left_canvas.configure(yscrollcommand=left_scroll.set)
+    left_canvas.pack(side="left", fill="y")
+    left_scroll.pack(side="left", fill="y", padx=(0, 10))
+    left = ttk.Frame(left_canvas)
+    left_window = left_canvas.create_window((0, 0), window=left, anchor="nw")
+    left.bind("<Configure>", lambda e: left_canvas.configure(
+        scrollregion=left_canvas.bbox("all")))
+    left_canvas.bind("<Configure>", lambda e: left_canvas.itemconfigure(
+        left_window, width=e.width))
+
+    def _wheel(event):
+        left_canvas.yview_scroll(int(-event.delta / 120), "units")
+    left_canvas.bind("<Enter>", lambda e: left_canvas.bind_all(
+        "<MouseWheel>", _wheel))
+    left_canvas.bind("<Leave>", lambda e: left_canvas.unbind_all(
+        "<MouseWheel>"))
+
     right = ttk.Frame(main_frame)
     right.pack(side="right", fill="both", expand=True)
 

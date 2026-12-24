@@ -26,8 +26,11 @@ signup runner. The signup itself opens Chrome, since it fills a real website.
 
 Flow: email → verification code (auto-filled) → first/last name → birthdate
 (day/month/year), with a fresh Gmail plus-address, random name, and random
-adult birthdate (21–45) per signup. Advanced selectors and custom steps JSON
-are available for other signup shapes.
+adult birthdate (21–45) per signup. Form fields are auto-detected: if a configured selector doesn't match,
+the app scans the page and guesses fields by type, placeholder, label
+and autocomplete (email, name, birthdate, code, buttons). Advanced
+selectors and custom steps JSON are available for other signup shapes.
+The left column scrolls with the mouse wheel on shorter screens.
 
 Use only on sites you own or have permission to automate, and follow the
 site's terms. No CAPTCHA/phone bypass — manual verification pauses for you.
