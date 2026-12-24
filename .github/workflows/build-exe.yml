@@ -1,0 +1,33 @@
+name: Build SignupBot.exe
+
+on:
+  workflow_dispatch:        # run manually from the Actions tab
+  push:
+    branches: [main]
+
+jobs:
+  build-windows-exe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+          python -m playwright install chromium
+
+      - name: Build .exe with PyInstaller
+        run: >
+          python -m PyInstaller --onefile --windowed --name SignupBot
+          --collect-all playwright app.py
+
+      - name: Upload SignupBot.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: SignupBot-exe
+          path: dist/SignupBot.exe
